@@ -149,7 +149,8 @@ struct ProviderSection: View {
                 }
             }
         } else if provider == .antigravity {
-            // Show Pro + Flash usage (direct API) or Pro + Cloud (language server)
+            // Show Pro + Flash usage (direct API) or Pro + Cloud (language server),
+            // or 5h + Wk badges for the agy CLI quota-summary groups.
             let proLimit = allLimits.first { $0.name == "Pro" || $0.name == "Gemini Pro" }
             let flashLimit = allLimits.first { $0.name == "Flash" || $0.name == "Gemini Flash" }
             let cloudLimit = allLimits.first { $0.name == "Cloud" }
@@ -164,8 +165,23 @@ struct ProviderSection: View {
                 if let cloud = cloudLimit, flashLimit == nil {
                     miniLimitBadge(label: "Cloud", limit: cloud)
                 }
-                if proLimit == nil && flashLimit == nil && cloudLimit == nil, let first = allLimits.first {
-                    percentBadge(remaining: first.remainingPercentage(at: Date()), color: first.limitColor)
+                if proLimit == nil && flashLimit == nil && cloudLimit == nil {
+                    let now = Date()
+                    let fiveH = allLimits
+                        .filter { $0.windowType == .fiveHour }
+                        .max { $0.percentUsed(at: now) < $1.percentUsed(at: now) }
+                    let weekly = allLimits
+                        .filter { $0.windowType == .weekly }
+                        .max { $0.percentUsed(at: now) < $1.percentUsed(at: now) }
+                    if let fiveH {
+                        miniLimitBadge(label: "5h", limit: fiveH)
+                    }
+                    if let weekly {
+                        miniLimitBadge(label: "Wk", limit: weekly)
+                    }
+                    if fiveH == nil && weekly == nil, let first = allLimits.first {
+                        livePercentBadge(limit: first)
+                    }
                 }
             }
         } else if provider == .cursor {

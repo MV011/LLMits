@@ -51,6 +51,9 @@ final class CredentialWatcher {
             home.appendingPathComponent(".grok"),                  // Grok CLI auth.json
             home.appendingPathComponent(".codex"),                 // Codex CLI auth.json
             home.appendingPathComponent(".gemini"),                // Gemini/Antigravity oauth_creds.json
+            home.appendingPathComponent(
+                "Library/Application Support/Antigravity"          // Antigravity CLI/app credential-user-scope
+            ),
             home.appendingPathComponent(".kimi-code/credentials"), // Kimi Code kimi-code.json
             home.appendingPathComponent(
                 "Library/Application Support/Cursor/User/globalStorage"  // Cursor state.vscdb
@@ -152,6 +155,7 @@ final class CredentialWatcher {
             ".codex/auth.json",
             ".gemini/oauth_creds.json",
             ".gemini/google_accounts.json",
+            "Library/Application Support/Antigravity/credential-user-scope",
             ".claude/.credentials.json",
             ".claude/credentials.json",
             ".kimi-code/credentials/kimi-code.json",

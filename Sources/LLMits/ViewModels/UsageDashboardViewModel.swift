@@ -35,19 +35,17 @@ public class UsageDashboardViewModel: ObservableObject {
     private var pendingRefresh = false
     private var pendingForce = false
 
-    private func service(for provider: Provider, antigravityServers: [AntigravityServerInfo] = []) -> UsageService {
+    private func service(for provider: Provider) -> UsageService {
         switch provider {
         case .anthropic: return AnthropicService()
         case .openai: return OpenAIService()
-        case .antigravity: return AntigravityService(cachedServers: antigravityServers)
+        case .antigravity: return AntigravityService()
         case .cursor: return CursorService()
         case .grok: return GrokService()
         case .kimi: return KimiService()
         }
     }
 
-    private var lastDiscoveredServers: [AntigravityServerInfo] = []
-    private var lastDiscoveryTime: Date?
     private var latestAccounts: [Account] = []
 
     func refreshAll(accounts: [Account], force: Bool = false) {
@@ -90,35 +88,12 @@ public class UsageDashboardViewModel: ObservableObject {
             isRefreshing = true
             debugLog("[Dashboard] refreshAll with \(accounts.count) accounts")
 
-            // Re-use cached Antigravity servers if discovered within last 60s
-            // (an empty result is cached too — "agy not running" shouldn't
-            // re-run ps discovery on every refresh).
-            let antigravityServers: [AntigravityServerInfo]
-            if accounts.contains(where: { $0.provider == .antigravity }) {
-                if let cached = lastDiscoveryTime,
-                   Date().timeIntervalSince(cached) < 60 {
-                    antigravityServers = lastDiscoveredServers
-                    debugLog("[Dashboard] reusing \(antigravityServers.count) cached Antigravity servers")
-                } else {
-                    // Offload the Process + wait so we don't block the current task's thread
-                    // (the function itself documents it must be outside task groups due to wait).
-                    antigravityServers = await Task.detached {
-                        discoverAntigravityServers()
-                    }.value
-                    lastDiscoveredServers = antigravityServers
-                    lastDiscoveryTime = Date()
-                    debugLog("[Dashboard] discovered \(antigravityServers.count) Antigravity servers")
-                }
-            } else {
-                antigravityServers = []
-            }
-
             // Build service + token map. Sequential: every KeychainManager.load
             // reads the same store, so a per-account task group only added
             // duplicated parsing.
             var tasks: [(UUID, UsageService, String)] = []
             for account in accounts {
-                let svc = service(for: account.provider, antigravityServers: antigravityServers)
+                let svc = service(for: account.provider)
                 let token = KeychainManager.load(key: account.tokenKeychainKey) ?? "mock"
                 tasks.append((account.id, svc, token))
             }

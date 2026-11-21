@@ -130,17 +130,20 @@ public class AccountsViewModel: ObservableObject {
         )
     }
 
-    /// Detect Antigravity availability: checks for running processes (desktop app or agy CLI)
-    /// AND the OAuth credentials file used by both surfaces.
+    /// Detect Antigravity availability: checks for the `agy` CLI binary,
+    /// legacy OAuth creds, or running Antigravity processes.
     nonisolated private static func isAntigravityAvailable() -> Bool {
-        // Check 1: OAuth creds file exists (works for both CLI and desktop)
+        // Check 1: `agy` CLI installed (primary quota path)
+        if AntigravityService.findAgyExecutable() != nil { return true }
+
+        // Check 2: Legacy OAuth creds file exists
         let home = FileManager.default.homeDirectoryForCurrentUser
         let hasOAuthCreds = FileManager.default.fileExists(
             atPath: home.appendingPathComponent(".gemini/oauth_creds.json").path
         )
         if hasOAuthCreds { return true }
 
-        // Check 2: Antigravity desktop app or agy CLI is running
+        // Check 3: Antigravity desktop app or agy CLI is running
         guard let output = ProcessRunner.captureOutput(
             executable: "/bin/ps",
             arguments: ["-ax", "-o", "command="]

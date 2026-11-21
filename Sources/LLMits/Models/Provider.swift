@@ -74,7 +74,7 @@ public enum Provider: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .anthropic: return "Session Token (from claude.ai)"
         case .openai: return "Session Token (from chatgpt.com)"
-        case .antigravity: return "Auto-discovered from ~/.gemini (no token needed)"
+        case .antigravity: return "Auto-discovered from agy CLI / Antigravity (no token needed)"
         case .cursor: return "Session Token (from cursor.com)"
         case .grok: return "Auto-discovered from ~/.grok/auth.json (Grok Build)"
         case .kimi: return "Auto-discovered from ~/.kimi-code/credentials (Kimi Code CLI)"

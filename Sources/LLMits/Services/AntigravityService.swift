@@ -93,19 +93,51 @@ private func discoverListeningPorts(pid: String) -> [Int] {
     return Array(Set(ports)).sorted()
 }
 
-/// Fetches Antigravity usage via two strategies:
+/// Fetches Antigravity usage via three strategies:
 ///
-/// 1. **Primary: Language Server** — `RetrieveUserQuotaSummary` on the Antigravity app
-///    or `agy` CLI local server (Gemini Models / Claude+GPT with Weekly + 5h limits).
-///    Falls back to `GetUserStatus` when the summary endpoint is unavailable.
+/// 1. **Primary: `agy` CLI** — `agy -p /usage --output-format json`, which handles
+///    OS keyring auth, token refresh, and quota loading without starting a turn or
+///    requiring a running local server.
 ///
-/// 2. **Fallback: Cloud API** — `retrieveUserQuotaSummary` or `fetchAvailableModels`
-///    with OAuth creds when no local server is reachable.
+/// 2. **Fallback: Language Server** — `RetrieveUserQuotaSummary` / `GetUserStatus`
+///    on a running Antigravity desktop app or `agy` local server.
+///
+/// 3. **Fallback: Cloud API** — `retrieveUserQuotaSummary` / `fetchAvailableModels`
+///    with legacy `~/.gemini/oauth_creds.json` OAuth credentials.
 struct AntigravityService: UsageService {
     private static let providerKey = "antigravity"
     private static let codeAssistEndpoint = "https://cloudcode-pa.googleapis.com/v1internal"
 
     var cachedServers: [AntigravityServerInfo] = []
+
+    /// Locates the `agy` binary across `PATH` and standard macOS install locations
+    /// (GUI apps launched from Finder/launchd have a minimal `PATH` without `~/.local/bin`).
+    static func findAgyExecutable(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
+        var candidates: [String] = []
+        if let pathEnv = environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+                candidates.append(URL(fileURLWithPath: String(dir)).appendingPathComponent("agy").path)
+            }
+        }
+        candidates.append(contentsOf: [
+            homeDirectory.appendingPathComponent(".local/bin/agy").path,
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            homeDirectory.appendingPathComponent(".gemini/antigravity-cli/bin/agy").path,
+        ])
+
+        var seen = Set<String>()
+        for candidate in candidates where seen.insert(candidate).inserted {
+            if isExecutable(candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
 
     /// The active Google account email from ~/.gemini/google_accounts.json.
     func currentIdentity() async -> String? {
@@ -124,16 +156,34 @@ struct AntigravityService: UsageService {
             throw ServiceError.httpError(429)
         }
 
-        // Offload the Process + wait so we don't block the current task's thread
-        // (the function itself documents it must be outside task groups due to wait).
+        // Strategy 1: `agy -p /usage --output-format json` (handles keyring auth + live quota)
+        var cliError: Error?
+        if let agyPath = Self.findAgyExecutable() {
+            do {
+                let result = try await fetchViaCLI(executablePath: agyPath)
+                RateLimiter.shared.clear(Self.providerKey)
+                return result
+            } catch {
+                debugLog("[Antigravity] agy CLI quota failed: \(error), trying fallbacks")
+                cliError = error
+            }
+        } else {
+            debugLog("[Antigravity] agy executable not found in PATH or standard locations")
+        }
+
+        // Strategy 2: Local language server (Antigravity desktop IDE / legacy local server)
+        // Run Process + waitUntilExit on GCD so it never blocks Swift's cooperative pool.
         let servers: [AntigravityServerInfo]
         if cachedServers.isEmpty {
-            servers = await Task.detached { discoverAntigravityServers() }.value
+            servers = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .utility).async {
+                    cont.resume(returning: discoverAntigravityServers())
+                }
+            }
         } else {
             servers = cachedServers
         }
 
-        // Strategy 1: Language server (Antigravity IDE / agy local quota surface)
         if !servers.isEmpty {
             do {
                 let result = try await fetchViaLanguageServer(servers: servers)
@@ -144,7 +194,7 @@ struct AntigravityService: UsageService {
             }
         }
 
-        // Strategy 2: Cloud quota summary / models API
+        // Strategy 3: Legacy Cloud OAuth API (~/.gemini/oauth_creds.json)
         if let oauthCreds = try? GoogleOAuthHelper.readOAuthCreds() {
             do {
                 var accessToken = try await GoogleOAuthHelper.resolveAccessToken(oauthCreds)
@@ -177,12 +227,105 @@ struct AntigravityService: UsageService {
             }
         }
 
+        if let cliError {
+            throw cliError
+        }
         if servers.isEmpty {
             throw ServiceError.processNotFound(
-                "Antigravity is not running. Keep `agy` open or launch the desktop app, then refresh."
+                "Antigravity CLI not found. Install `agy` or launch the desktop app, then refresh."
             )
         }
         throw ServiceError.processNotFound("Antigravity is running but could not connect to quota API.")
+    }
+
+    // MARK: - Strategy 1: agy CLI
+
+    private func fetchViaCLI(executablePath: String) async throws -> [UsageGroup] {
+        let result: ProcessRunner.Result? = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                let output = ProcessRunner.run(
+                    executable: executablePath,
+                    arguments: [
+                        "-p", "/usage",
+                        "--output-format", "json",
+                        "--log-file", "/dev/null",
+                        "--print-timeout", "15s",
+                    ],
+                    timeout: 20
+                )
+                cont.resume(returning: output)
+            }
+        }
+
+        guard let result else {
+            throw ServiceError.processNotFound("Could not launch `agy` CLI.")
+        }
+
+        if !result.stdout.isEmpty {
+            if result.succeeded {
+                return try parseCLIUsageResponse(result.stdout)
+            }
+            if let error = extractCLIError(from: result.stdout) {
+                throw error
+            }
+        }
+
+        if result.terminationReason != .exit {
+            throw ServiceError.processNotFound("`agy -p /usage` timed out.")
+        }
+        throw ServiceError.processNotFound("`agy -p /usage` exited with status \(result.exitCode). Run `agy` to check sign-in.")
+    }
+
+    func parseCLIUsageResponse(_ data: Data) throws -> [UsageGroup] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ServiceError.parseError("Invalid JSON from `agy -p /usage`")
+        }
+
+        if let status = json["status"] as? String, status.uppercased() != "SUCCESS" {
+            throw extractCLIError(from: json)
+                ?? ServiceError.parseError("`agy -p /usage` returned status \(status)")
+        }
+
+        let command = json["command"] as? [String: Any]
+        let payload = (command?["data"] as? [String: Any])
+            ?? (json["data"] as? [String: Any])
+            ?? json
+
+        return try parseQuotaSummaryPayload(payload)
+    }
+
+    private func extractCLIError(from data: Data) -> ServiceError? {
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return extractCLIError(from: json)
+        }
+        let text = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !text.isEmpty else { return nil }
+        return classifyCLIErrorMessage(text)
+    }
+
+    private func extractCLIError(from json: [String: Any]) -> ServiceError? {
+        let candidates = [
+            json["error"] as? String,
+            (json["error"] as? [String: Any])?["message"] as? String,
+            json["message"] as? String,
+            json["response"] as? String,
+        ]
+        for message in candidates {
+            let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmed.isEmpty {
+                return classifyCLIErrorMessage(trimmed)
+            }
+        }
+        return nil
+    }
+
+    private func classifyCLIErrorMessage(_ message: String) -> ServiceError {
+        let lower = message.lowercased()
+        if lower.contains("not logged in") || lower.contains("sign in") || lower.contains("unauthenticated") || lower.contains("api key") || lower.contains("gemini_api_key") {
+            return .noCredentials(message)
+        }
+        return .parseError(message)
     }
 
     // MARK: - Strategy 2: Cloud API
@@ -480,9 +623,9 @@ struct AntigravityService: UsageService {
         return data
     }
 
-    // MARK: - Quota Summary Parsing (agy CLI format)
+    // MARK: - Quota Summary Parsing (agy CLI & language server formats)
 
-    private func parseQuotaSummaryResponse(_ data: Data) throws -> [UsageGroup] {
+    func parseQuotaSummaryResponse(_ data: Data) throws -> [UsageGroup] {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ServiceError.parseError("Invalid quota summary JSON")
         }
@@ -496,13 +639,17 @@ struct AntigravityService: UsageService {
             ?? (json["summary"] as? [String: Any])
             ?? json
 
+        return try parseQuotaSummaryPayload(payload)
+    }
+
+    private func parseQuotaSummaryPayload(_ payload: [String: Any]) throws -> [UsageGroup] {
         guard let groups = payload["groups"] as? [[String: Any]], !groups.isEmpty else {
             throw ServiceError.parseError("Missing quota groups in summary")
         }
 
         var usageGroups: [UsageGroup] = []
         for group in groups {
-            let groupName = (group["displayName"] as? String)?
+            let groupName = (group["name"] as? String ?? group["displayName"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Quota"
             guard let buckets = group["buckets"] as? [[String: Any]], !buckets.isEmpty else { continue }
 
@@ -524,23 +671,31 @@ struct AntigravityService: UsageService {
     }
 
     private func parseQuotaSummaryBucket(_ bucket: [String: Any]) -> UsageLimit? {
-        let bucketId = (bucket["bucketId"] as? String) ?? ""
-        let displayName = (bucket["displayName"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? bucketId
+        let bucketId = (bucket["id"] as? String) ?? (bucket["bucketId"] as? String) ?? ""
+        let rawName = (bucket["name"] as? String) ?? (bucket["displayName"] as? String) ?? bucketId
+        let displayName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !displayName.isEmpty else { return nil }
         if bucket["disabled"] as? Bool == true { return nil }
 
-        let remainingFraction = resolveRemainingFraction(from: bucket)
-        guard let remaining = remainingFraction else { return nil }
+        guard let remaining = resolveRemainingFraction(from: bucket), remaining.isFinite else { return nil }
+        let clampedRemaining = min(max(remaining, 0), 1)
 
-        let resetStr = bucket["resetTime"] as? String
-        let windowType = inferWindowType(bucketId: bucketId, displayName: displayName)
-        let windowSeconds = windowType == .weekly
-            ? TimeFormatter.weeklySeconds
-            : TimeFormatter.fiveHourSeconds
+        let resetStr = (bucket["reset_time"] as? String) ?? (bucket["resetTime"] as? String)
+        let windowType = resolveWindowType(
+            window: bucket["window"] as? String,
+            bucketId: bucketId,
+            displayName: displayName
+        )
+        let windowSeconds: Double
+        switch windowType {
+        case .weekly: windowSeconds = TimeFormatter.weeklySeconds
+        case .daily, .perDay: windowSeconds = 86400
+        case .monthly: windowSeconds = 30 * 86400
+        case .fiveHour, .unknown: windowSeconds = TimeFormatter.fiveHourSeconds
+        }
 
         let (adjustedUsed, resetAt) = TimeFormatter.resolveWindow(
-            percentUsed: 1.0 - remaining,
+            percentUsed: 1.0 - clampedRemaining,
             resetDateString: resetStr,
             windowSeconds: windowSeconds
         )
@@ -548,23 +703,48 @@ struct AntigravityService: UsageService {
         return UsageLimit(
             name: displayName,
             percentUsed: adjustedUsed,
-            detail: bucket["description"] as? String,
+            detail: sanitizeBucketDetail(bucket["description"] as? String),
             resetAt: resetAt,
             windowType: windowType
         )
     }
 
+    private func sanitizeBucketDetail(_ description: String?) -> String? {
+        guard let description else { return nil }
+        let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // Omit verbose prose that bakes in a countdown ("...will fully refresh in 6 days, 23 hours.")
+        // since UsageLimitRow already renders a live ticking countdown from `resetAt`.
+        let lower = trimmed.lowercased()
+        if lower.contains("refresh in") || lower.contains("reset") {
+            return nil
+        }
+        return trimmed
+    }
+
     private func resolveRemainingFraction(from bucket: [String: Any]) -> Double? {
-        if let rf = bucket["remainingFraction"] as? Double { return rf }
-        if let rf = bucket["remainingFraction"] as? Int { return Double(rf) }
+        if let rf = JSONNumber.double(from: bucket["remaining_fraction"] ?? bucket["remainingFraction"]) {
+            return rf
+        }
         guard let remaining = bucket["remaining"] as? [String: Any] else { return nil }
-        if let rf = remaining["remainingFraction"] as? Double { return rf }
-        if let rf = remaining["remainingFraction"] as? Int { return Double(rf) }
+        if let rf = JSONNumber.double(from: remaining["remaining_fraction"] ?? remaining["remainingFraction"]) {
+            return rf
+        }
         if let oneofCase = remaining["case"] as? String, oneofCase == "remainingFraction" {
-            if let val = remaining["value"] as? Double { return val }
-            if let val = remaining["value"] as? Int { return Double(val) }
+            return JSONNumber.double(from: remaining["value"])
         }
         return nil
+    }
+
+    private func resolveWindowType(window: String?, bucketId: String, displayName: String) -> UsageLimit.WindowType {
+        if let window {
+            let lower = window.lowercased()
+            if lower.contains("week") || lower.contains("7d") { return .weekly }
+            if lower.contains("5h") || lower.contains("five") { return .fiveHour }
+            if lower.contains("day") || lower.contains("24h") || lower == "1d" { return .daily }
+            if lower.contains("month") || lower.contains("30d") { return .monthly }
+        }
+        return inferWindowType(bucketId: bucketId, displayName: displayName)
     }
 
     private func inferWindowType(bucketId: String, displayName: String) -> UsageLimit.WindowType {
