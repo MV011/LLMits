@@ -85,21 +85,6 @@ public enum TimeFormatter {
         return (adjusted, resetDate)
     }
 
-    /// Legacy wrapper — prefer `resolveWindow`. Still used by a few call sites
-    /// that only need the baked string during the transition.
-    static func adjustForStaleReset(
-        percentUsed: Double,
-        resetDateString: String?,
-        windowSeconds: Double
-    ) -> (percentUsed: Double, resetDetail: String?) {
-        let resolved = resolveWindow(
-            percentUsed: percentUsed,
-            resetDateString: resetDateString,
-            windowSeconds: windowSeconds
-        )
-        return (resolved.percentUsed, resolved.resetAt.flatMap { formatRemaining($0.timeIntervalSinceNow) })
-    }
-
     // MARK: - Reset date helpers
 
     static func parseResetDate(isoString: String?) -> Date? {
@@ -166,18 +151,6 @@ public enum TimeFormatter {
         } else {
             return "Resets in <1m"
         }
-    }
-
-    /// Format from epoch timestamp or seconds-from-now.
-    static func formatResetTime(epochOrSeconds: Double?, isEpoch: Bool) -> String? {
-        guard let date = parseResetDate(epochOrSeconds: epochOrSeconds, isEpoch: isEpoch) else { return nil }
-        return formatRemaining(date.timeIntervalSinceNow)
-    }
-
-    /// Format from an ISO 8601 timestamp string.
-    static func formatResetTime(isoString: String) -> String? {
-        guard let date = parseResetDate(isoString: isoString) else { return nil }
-        return formatRemaining(date.timeIntervalSinceNow)
     }
 
     // MARK: - Window Duration Constants

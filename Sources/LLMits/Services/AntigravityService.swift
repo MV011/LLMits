@@ -108,8 +108,6 @@ struct AntigravityService: UsageService {
     private static let providerKey = "antigravity"
     private static let codeAssistEndpoint = "https://cloudcode-pa.googleapis.com/v1internal"
 
-    var cachedServers: [AntigravityServerInfo] = []
-
     /// Locates the `agy` binary across `PATH` and standard macOS install locations
     /// (GUI apps launched from Finder/launchd have a minimal `PATH` without `~/.local/bin`).
     static func findAgyExecutable(
@@ -173,15 +171,10 @@ struct AntigravityService: UsageService {
 
         // Strategy 2: Local language server (Antigravity desktop IDE / legacy local server)
         // Run Process + waitUntilExit on GCD so it never blocks Swift's cooperative pool.
-        let servers: [AntigravityServerInfo]
-        if cachedServers.isEmpty {
-            servers = await withCheckedContinuation { cont in
-                DispatchQueue.global(qos: .utility).async {
-                    cont.resume(returning: discoverAntigravityServers())
-                }
+        let servers = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                cont.resume(returning: discoverAntigravityServers())
             }
-        } else {
-            servers = cachedServers
         }
 
         if !servers.isEmpty {

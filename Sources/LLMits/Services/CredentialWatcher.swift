@@ -17,6 +17,10 @@ import Foundation
 /// which breaks per-file vnode watching, so containing directories are watched.
 final class CredentialWatcher {
     private var sources: [DispatchSourceFileSystemObject] = []
+    /// Dedicated vnode source for ~/.claude.json (which lives in $HOME rather
+    /// than ~/.claude). Re-attached automatically when Claude Code replaces
+    /// the file atomically via rename/delete.
+    private var claudeConfigSource: DispatchSourceFileSystemObject?
     /// Paths of directories with a live dispatch source — used to pick up
     /// directories that only appear later (e.g. ~/.grok on first login).
     private var watchedPaths: Set<String> = []
@@ -62,11 +66,12 @@ final class CredentialWatcher {
     }
 
     func start() {
-        guard sources.isEmpty else { return }
+        guard sources.isEmpty && claudeConfigSource == nil else { return }
 
         queue.async { [weak self] in
             guard let self else { return }
             self.lastFingerprint = self.credentialFingerprint()
+            self.watchClaudeConfigIfNeeded()
         }
 
         for dir in Self.watchDirectories {
@@ -78,8 +83,41 @@ final class CredentialWatcher {
         sources.forEach { $0.cancel() }
         sources.removeAll()
         watchedPaths.removeAll()
+        claudeConfigSource?.cancel()
+        claudeConfigSource = nil
         debounceWorkItem?.cancel()
         debounceWorkItem = nil
+    }
+
+    private func watchClaudeConfigIfNeeded() {
+        guard claudeConfigSource == nil else { return }
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".claude.json").path
+        let fd = open(path, O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete],
+            queue: queue
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let flags = source.data
+            if flags.contains(.delete) || flags.contains(.rename) {
+                source.cancel()
+                if self.claudeConfigSource === source {
+                    self.claudeConfigSource = nil
+                }
+            }
+            self.scheduleCheck()
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        source.resume()
+        claudeConfigSource = source
+        debugLog("[CredentialWatcher] watching \(path)")
     }
 
     private func watchDirectory(_ dir: URL) {
@@ -130,8 +168,9 @@ final class CredentialWatcher {
     }
 
     private func checkForCredentialChange() {
-        // Pick up credential directories that appeared since the last check.
+        // Pick up credential directories (and replaced ~/.claude.json) that appeared since the last check.
         watchNewDirectories()
+        watchClaudeConfigIfNeeded()
         let fingerprint = credentialFingerprint()
         guard fingerprint != lastFingerprint else { return }
         lastFingerprint = fingerprint

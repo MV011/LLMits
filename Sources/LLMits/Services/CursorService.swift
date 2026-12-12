@@ -179,11 +179,6 @@ struct CursorService: UsageService {
         return (userId, jwt)
     }
 
-    // Keep the old name as alias for discovery (which runs in detached task)
-    static func buildCookieFromDB() -> String? {
-        buildCookieFromDBSync()
-    }
-
     /// Decodes a JWT and extracts the workos user ID from the `sub` claim
     private static func extractUserIdFromJWT(_ jwt: String) -> String? {
         guard let sub = JWT.payload(jwt)?["sub"] as? String else { return nil }
@@ -193,11 +188,6 @@ struct CursorService: UsageService {
             return String(sub.split(separator: "|").last ?? "")
         }
         return sub
-    }
-
-    /// Legacy check used by auto-discovery — just verifies tokens exist
-    static func readCursorJWT() -> String? {
-        return buildCookieFromDB() != nil ? "found" : nil
     }
 
     private func fetchUsageSummary(cookie: String) async throws -> [String: Any] {

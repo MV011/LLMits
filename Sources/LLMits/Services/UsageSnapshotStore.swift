@@ -133,6 +133,24 @@ public final class UsageSnapshotStore: @unchecked Sendable {
         return result
     }
 
+    public func loadIdentity(provider: Provider, identity: String) -> UsageSnapshot? {
+        let trimmed = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard openIfNeeded() else { return nil }
+
+        let sql = "SELECT payload FROM identity_snapshots WHERE provider = ? AND LOWER(identity) = LOWER(?) LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, provider.rawValue, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, trimmed, -1, SQLITE_TRANSIENT)
+
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return decodePayload(stmt, column: 0)
+    }
+
     public func deleteIdentity(provider: Provider, identity: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -214,12 +232,14 @@ public final class UsageSnapshotStore: @unchecked Sendable {
         }
     }
 
-    /// Persist last-known-good usage for this CLI identity. Empty groups on
-    /// error must not wipe a previous good roster row.
+    /// Persist last-known-good usage for this CLI identity. Failed fetches or
+    /// empty groups must never overwrite a roster row (an error right after an
+    /// account switch would otherwise stamp the previous account's percentages
+    /// onto the new identity).
     private func writeIdentitySnapshotUnlocked(_ snapshot: UsageSnapshot, replace: Bool) {
         guard let identity = snapshot.identity?.trimmingCharacters(in: .whitespacesAndNewlines),
               !identity.isEmpty else { return }
-        if snapshot.groups.isEmpty { return }
+        guard snapshot.error == nil, !snapshot.groups.isEmpty else { return }
         guard let json = encode(snapshot) else { return }
 
         let sql: String
