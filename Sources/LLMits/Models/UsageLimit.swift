@@ -54,8 +54,6 @@ public struct UsageLimit: Identifiable, Codable, Equatable {
         Int((percentRemaining(at: date) * 100).rounded())
     }
 
-    var percentRemaining: Double { 1.0 - percentUsed }
-
     func limitColor(at date: Date = Date()) -> Color {
         let used = percentUsed(at: date)
         if used < 0.5 { return .green }

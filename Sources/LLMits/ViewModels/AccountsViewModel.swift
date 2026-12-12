@@ -31,7 +31,7 @@ public class AccountsViewModel: ObservableObject {
             let hasClaude = Self.hasClaudeCodeCredentials()
             let hasCodex = Self.hasCodexCredentials()
             let hasAntigravity = Self.isAntigravityAvailable()
-            let hasCursor = CursorService.readCursorJWT() != nil
+            let hasCursor = CursorService.readAuthTokensSync() != nil
             let hasGrok = Self.hasGrokCredentials()
             let hasKimi = Self.hasKimiCredentials()
 

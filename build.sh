@@ -20,6 +20,14 @@ if $RELEASE; then
     CONFIG="release"
 fi
 
+# SwiftUI macros (SwiftUIMacros) require Xcode rather than standalone CommandLineTools.
+if [ -z "${DEVELOPER_DIR:-}" ] && [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+    ACTIVE_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+    if [[ "$ACTIVE_DEV_DIR" != *.app/Contents/Developer ]]; then
+        export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+    fi
+fi
+
 echo "🔨 Building LLMits ($CONFIG)..."
 swift build -c $CONFIG 2>&1
 

@@ -11,6 +11,33 @@ struct AccountUsageData: Identifiable {
     /// Identity (email/user id) the live credential belongs to — may differ
     /// from the account's stored display name after a CLI account switch.
     var identity: String?
+
+    /// Reconciles a fetch result into the live dashboard row.
+    /// Keeps last-known-good groups on transient errors for the *same* identity,
+    /// but refuses to carry over groups from a *different* identity after an
+    /// account switch (hydrating the new identity's own cached groups if present).
+    mutating func applyFetchResult(
+        groups fetchedGroups: [UsageGroup]?,
+        error fetchedError: String?,
+        identity fetchedIdentity: String?,
+        cachedGroupsForNewIdentity: () -> [UsageGroup]?
+    ) {
+        if let fetchedGroups {
+            self.groups = fetchedGroups
+        } else {
+            let identityChanged: Bool = switch (self.identity, fetchedIdentity) {
+            case (nil, _): false
+            case let (prev?, next?): prev.localizedCaseInsensitiveCompare(next) != .orderedSame
+            case (.some, nil): true
+            }
+            if identityChanged {
+                self.groups = cachedGroupsForNewIdentity() ?? []
+            }
+        }
+        self.isLoading = false
+        self.error = fetchedError
+        self.identity = fetchedIdentity
+    }
 }
 
 @MainActor
@@ -86,7 +113,14 @@ public class UsageDashboardViewModel: ObservableObject {
 
         Task {
             isRefreshing = true
-            debugLog("[Dashboard] refreshAll with \(accounts.count) accounts")
+            debugLog("[Dashboard] refreshAll with \(accounts.count) accounts (force=\(force))")
+
+            // Explicit manual refresh clears auth caches & Keychain failure
+            // cooldowns so retrying after a denied/stale prompt works immediately.
+            if force {
+                await TokenResolver.shared.invalidateCache()
+                TokenCache.shared.invalidateAllProviders()
+            }
 
             // Build service + token map. Sequential: every KeychainManager.load
             // reads the same store, so a per-account task group only added
@@ -119,13 +153,21 @@ public class UsageDashboardViewModel: ObservableObject {
                 for await (accountId, groups, error, identity) in group {
                     debugLog("[Dashboard] received result for \(accountId)")
                     if let idx = self.accountUsages.firstIndex(where: { $0.id == accountId }) {
-                        // Keep last-known-good groups on error — only replace on success.
-                        if let groups {
-                            self.accountUsages[idx].groups = groups
-                        }
-                        self.accountUsages[idx].isLoading = false
-                        self.accountUsages[idx].error = error
-                        self.accountUsages[idx].identity = identity
+                        let provider = self.accountUsages[idx].account.provider
+                        self.accountUsages[idx].applyFetchResult(
+                            groups: groups,
+                            error: error,
+                            identity: identity,
+                            cachedGroupsForNewIdentity: {
+                                guard let identity,
+                                      let snap = self.snapshotStore.loadIdentity(provider: provider, identity: identity),
+                                      snap.error == nil,
+                                      !snap.groups.isEmpty else {
+                                    return nil
+                                }
+                                return snap.groups
+                            }
+                        )
                         self.persistSnapshot(self.accountUsages[idx])
                     }
                 }

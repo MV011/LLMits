@@ -14,7 +14,6 @@ import Security
 struct AnthropicService: UsageService {
     private static let providerKey = "anthropic"
     private let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
-    private static let keychainService = "Claude Code-credentials"
 
     func fetchUsage(token: String) async throws -> [UsageGroup] {
         // Shared rate-limit backoff
@@ -67,17 +66,20 @@ struct AnthropicService: UsageService {
     func currentIdentity() async -> String? {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .utility).async {
-                let home = FileManager.default.homeDirectoryForCurrentUser
-                let path = home.appendingPathComponent(".claude.json")
-                guard let data = try? Data(contentsOf: path),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let account = json["oauthAccount"] as? [String: Any] else {
-                    cont.resume(returning: nil)
-                    return
-                }
-                cont.resume(returning: account["emailAddress"] as? String)
+                cont.resume(returning: Self.readCurrentIdentitySync())
             }
         }
+    }
+
+    static func readCurrentIdentitySync() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let path = home.appendingPathComponent(".claude.json")
+        guard let data = try? Data(contentsOf: path),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let account = json["oauthAccount"] as? [String: Any] else {
+            return nil
+        }
+        return (account["emailAddress"] as? String) ?? (account["accountUuid"] as? String)
     }
 
     // MARK: - Networking
@@ -233,17 +235,80 @@ struct AnthropicService: UsageService {
 
 // MARK: - Token Resolution Actor
 
+struct ClaudeKeychainCandidate: Equatable, Sendable {
+    let account: String?
+    let modificationDate: Date?
+}
+
 /// Serialized token resolver — ensures only ONE Keychain read happens at a time,
 /// even when multiple tasks are fetching usage concurrently.
-/// Caches credentials for the app's lifetime; only re-reads on explicit invalidation (e.g., after 401).
+/// Caches credentials in memory and re-reads automatically when the token
+/// expires, the active ~/.claude.json identity changes, the Keychain item's
+/// modification date changes, or the cache is explicitly invalidated (e.g., on
+/// 401 or manual Refresh).
 actor TokenResolver {
     static let shared = TokenResolver()
+
+    static let keychainService = "Claude Code-credentials"
+    static let missingCredentialsMessage =
+        "Install Claude Code CLI and run 'claude' to login, or paste an OAuth token manually."
+    static let deniedKeychainMessage =
+        "Keychain access to Claude credentials was denied — click Refresh and approve the prompt to continue."
+
+    struct FullCredentials: Sendable {
+        let accessToken: String
+        let expiresAt: Double
+    }
+
+    /// Credentials plus Keychain metadata, so callers can distinguish
+    /// "no credentials stored" from "user denied the prompt" and track
+    /// which Keychain item revision was loaded.
+    struct LoadResult: Sendable {
+        let credentials: FullCredentials?
+        let keychainStatus: OSStatus
+        let keychainAccount: String?
+        let keychainModDate: Date?
+
+        init(
+            credentials: FullCredentials?,
+            keychainStatus: OSStatus,
+            keychainAccount: String? = nil,
+            keychainModDate: Date? = nil
+        ) {
+            self.credentials = credentials
+            self.keychainStatus = keychainStatus
+            self.keychainAccount = keychainAccount
+            self.keychainModDate = keychainModDate
+        }
+    }
+
+    /// Cheap, non-interactive snapshot of the current Claude CLI state
+    /// (local ~/.claude.json identity + metadata-only Keychain lookup).
+    /// Never triggers a macOS Keychain password prompt.
+    struct EnvironmentProbe: Equatable, Sendable {
+        let identity: String?
+        let preferredKeychainAccount: String?
+        let preferredKeychainModDate: Date?
+    }
 
     private struct CachedCredentials {
         let accessToken: String
         let expiresAt: Double  // epoch milliseconds
-        let readAt: Date       // when we cached this
+        let readAt: Date
+        let identity: String?
+        let keychainAccount: String?
+        let keychainModDate: Date?
     }
+
+    private struct FailureState {
+        let at: Date
+        let message: String
+        let probe: EnvironmentProbe
+    }
+
+    private let loader: @Sendable () async -> LoadResult
+    private let probeEnvironment: @Sendable () async -> EnvironmentProbe
+    private let now: @Sendable () -> Date
 
     private var cached: CachedCredentials?
     /// Single-flight guard: concurrent cold resolve() calls (e.g. two Claude
@@ -257,28 +322,47 @@ actor TokenResolver {
 
     /// After a failed/cancelled Keychain read, don't touch the Keychain again
     /// for this long — otherwise every timer tick re-triggers the interactive
-    /// prompt. Cleared by invalidateCache() (e.g. credential-watcher events),
-    /// so real logins are picked up immediately.
+    /// prompt. Cleared by invalidateCache() (e.g. manual Refresh, credential-watcher
+    /// events, 401 retry) or automatically when the active account / Keychain item changes.
     private let failureCooldown: TimeInterval = 5 * 60
-    private var lastFailure: Date?
+    private var lastFailure: FailureState?
 
-    private init() {}
+    init(
+        loader: @escaping @Sendable () async -> LoadResult = { await TokenResolver.loadCredentialsAsync() },
+        probeEnvironment: @escaping @Sendable () async -> EnvironmentProbe = { await TokenResolver.probeEnvironmentAsync() },
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.loader = loader
+        self.probeEnvironment = probeEnvironment
+        self.now = now
+    }
 
-    /// Resolve the access token. Uses cache if valid, otherwise reads from Keychain/file.
+    /// Resolve the access token. Uses cache if still valid for the current
+    /// Claude identity and Keychain revision, otherwise reads from Keychain/file.
     func resolve(manualToken: String) async throws -> String {
         // Manual token passthrough
         if manualToken != "mock-token" && manualToken != "mock" && !manualToken.isEmpty {
             return manualToken
         }
 
-        // Check memory cache first — avoids Keychain prompts entirely
+        // Probe current ~/.claude.json identity + metadata-only Keychain mdat
+        // (never prompts) so account switches or CLI token rotations invalidate
+        // a still-unexpired cached token even if CredentialWatcher missed them.
+        let probe = await probeEnvironment()
+
+        // Check memory cache first — avoids Keychain prompts entirely when unchanged
         if let c = cached {
-            let nowMs = Date().timeIntervalSince1970 * 1000
-            if c.expiresAt > nowMs + 60_000 {
-                return c.accessToken
+            if isCacheStale(c, against: probe) {
+                debugLog("[TokenResolver] Claude identity or Keychain revision changed, invalidating cache")
+                cached = nil
+                lastReadTime = nil
+            } else {
+                let nowMs = now().timeIntervalSince1970 * 1000
+                if c.expiresAt > nowMs + 60_000 {
+                    return c.accessToken
+                }
+                debugLog("[TokenResolver] cached token expired, will re-read")
             }
-            // Token expired in cache — but don't re-read if we just did
-            debugLog("[TokenResolver] cached token expired, will re-read")
         }
 
         // Join an already-running read rather than starting a second one
@@ -286,64 +370,103 @@ actor TokenResolver {
             return try await inFlight.value
         }
 
-        let task = Task { try await self.readFreshCredentials() }
+        let task = Task { try await self.readFreshCredentials(probe: probe) }
         inFlight = task
         defer { inFlight = nil }
         return try await task.value
     }
 
-    /// Clear the cache, forcing a fresh Keychain/file read on next resolve().
-    /// Also clears the failure cooldown so credential-watcher events and 401
-    /// retries always get a real read.
+    /// Clear the cache and failure cooldown, forcing a fresh Keychain/file read
+    /// on the next resolve(). Called on manual Refresh, 401 retries, and
+    /// CredentialWatcher events.
     func invalidateCache() {
         debugLog("[TokenResolver] cache invalidated")
         cached = nil
         lastFailure = nil
+        lastReadTime = nil
+    }
+
+    private func isCacheStale(_ c: CachedCredentials, against probe: EnvironmentProbe) -> Bool {
+        if !identitiesMatch(c.identity, probe.identity) {
+            return true
+        }
+        if let cachedAccount = c.keychainAccount,
+           let probedAccount = probe.preferredKeychainAccount,
+           cachedAccount != probedAccount {
+            return true
+        }
+        if let cachedMod = c.keychainModDate,
+           let probedMod = probe.preferredKeychainModDate,
+           cachedMod != probedMod {
+            return true
+        }
+        return false
+    }
+
+    private func identitiesMatch(_ lhs: String?, _ rhs: String?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (a?, b?):
+            return a.localizedCaseInsensitiveCompare(b) == .orderedSame
+        default:
+            return false
+        }
     }
 
     /// Read fresh credentials from Keychain (primary) or credentials files (fallback).
     /// Throttled to prevent hammering the Keychain on repeated failures.
-    /// The actual Keychain SecItem access is offloaded to a GCD queue so we don't block
-    /// Swift concurrency cooperative threads (or the main thread) while waiting for
-    /// the user to approve the keychain permission dialog.
-    private func readFreshCredentials() async throws -> String {
+    private func readFreshCredentials(probe: EnvironmentProbe) async throws -> String {
+        let currentTime = now()
+
         // Throttle: don't re-read Keychain more than once per `minReadInterval`
         if let lastRead = lastReadTime,
-           Date().timeIntervalSince(lastRead) < minReadInterval,
+           currentTime.timeIntervalSince(lastRead) < minReadInterval,
            let c = cached {
             debugLog("[TokenResolver] throttled, returning stale cached token")
             return c.accessToken
         }
 
         // Cooldown after a failed/cancelled read — without it, every timer tick
-        // re-triggers the interactive Keychain prompt.
-        if let failed = lastFailure,
-           Date().timeIntervalSince(failed) < failureCooldown {
-            debugLog("[TokenResolver] in failure cooldown, skipping Keychain read")
-            throw ServiceError.noCredentials("Install Claude Code CLI and run 'claude' to login, or paste an OAuth token manually.")
+        // re-triggers the interactive Keychain prompt. Break out early if the
+        // user switched accounts or updated the Keychain item since the failure.
+        if let failed = lastFailure {
+            if failed.probe != probe {
+                debugLog("[TokenResolver] environment changed since last failure, clearing cooldown")
+                lastFailure = nil
+            } else if currentTime.timeIntervalSince(failed.at) < failureCooldown {
+                debugLog("[TokenResolver] in failure cooldown, skipping Keychain read")
+                throw ServiceError.noCredentials(failed.message)
+            }
         }
 
         debugLog("[TokenResolver] reading fresh credentials from Keychain/file")
-        let loadResult = await Self.loadCredentialsAsync()
+        let loadResult = await loader()
         guard let creds = loadResult.credentials else {
-            lastFailure = Date()
-            if loadResult.keychainStatus == errSecUserCanceled || loadResult.keychainStatus == errSecAuthFailed {
-                // The user denied/cancelled the Keychain prompt — don't tell
-                // them to install the CLI they already have.
-                throw ServiceError.noCredentials("Keychain access to Claude credentials was denied — approve the prompt to continue.")
+            let message: String
+            switch loadResult.keychainStatus {
+            case errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed:
+                message = Self.deniedKeychainMessage
+            default:
+                message = Self.missingCredentialsMessage
             }
-            throw ServiceError.noCredentials("Install Claude Code CLI and run 'claude' to login, or paste an OAuth token manually.")
+            lastFailure = FailureState(at: now(), message: message, probe: probe)
+            throw ServiceError.noCredentials(message)
         }
         lastFailure = nil
 
+        let loadedAt = now()
         cached = CachedCredentials(
             accessToken: creds.accessToken,
             expiresAt: creds.expiresAt,
-            readAt: Date()
+            readAt: loadedAt,
+            identity: probe.identity,
+            keychainAccount: loadResult.keychainAccount ?? probe.preferredKeychainAccount,
+            keychainModDate: loadResult.keychainModDate ?? probe.preferredKeychainModDate
         )
-        lastReadTime = Date()
+        lastReadTime = loadedAt
 
-        let nowMs = Date().timeIntervalSince1970 * 1000
+        let nowMs = loadedAt.timeIntervalSince1970 * 1000
         if creds.expiresAt > nowMs + 60_000 {
             debugLog("[TokenResolver] fresh token valid, expires in \(Int((creds.expiresAt - nowMs) / 1000))s")
             return creds.accessToken
@@ -354,19 +477,85 @@ actor TokenResolver {
         return creds.accessToken
     }
 
+    // MARK: - Keychain Candidate Selection
+
+    /// Orders matching `"Claude Code-credentials"` Keychain entries so the
+    /// logged-in macOS user's item always takes precedence over stray entries
+    /// (e.g. `acct="unknown"` written by a subshell with `USER` unset).
+    /// Within the same priority tier, newer modification dates win.
+    static func orderedKeychainCandidates(
+        _ candidates: [ClaudeKeychainCandidate],
+        currentUser: String
+    ) -> [ClaudeKeychainCandidate] {
+        func tier(for account: String?) -> Int {
+            guard let account, !account.isEmpty else { return 3 }
+            if account == currentUser { return 0 }
+            if account.localizedCaseInsensitiveCompare("unknown") == .orderedSame { return 2 }
+            return 1
+        }
+
+        return candidates.sorted { lhs, rhs in
+            let lTier = tier(for: lhs.account)
+            let rTier = tier(for: rhs.account)
+            if lTier != rTier { return lTier < rTier }
+
+            let lMod = lhs.modificationDate ?? .distantPast
+            let rMod = rhs.modificationDate ?? .distantPast
+            if lMod != rMod { return lMod > rMod }
+
+            return (lhs.account ?? "") < (rhs.account ?? "")
+        }
+    }
+
+    /// Metadata-only query for all `"Claude Code-credentials"` items.
+    /// Does NOT request `kSecReturnData`, so macOS never shows a password prompt.
+    private static func listKeychainCandidates() -> (candidates: [ClaudeKeychainCandidate], status: OSStatus) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else {
+            return ([], status)
+        }
+
+        let items: [[String: Any]]
+        if let array = result as? [[String: Any]] {
+            items = array
+        } else if let single = result as? [String: Any] {
+            items = [single]
+        } else {
+            items = []
+        }
+
+        let candidates = items.map { attrs in
+            ClaudeKeychainCandidate(
+                account: attrs[kSecAttrAccount as String] as? String,
+                modificationDate: attrs[kSecAttrModificationDate as String] as? Date
+            )
+        }
+        return (orderedKeychainCandidates(candidates, currentUser: NSUserName()), status)
+    }
+
+    private static func probeEnvironmentAsync() async -> EnvironmentProbe {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let identity = AnthropicService.readCurrentIdentitySync()
+                let preferred = listKeychainCandidates().candidates.first
+                continuation.resume(returning: EnvironmentProbe(
+                    identity: identity,
+                    preferredKeychainAccount: preferred?.account,
+                    preferredKeychainModDate: preferred?.modificationDate
+                ))
+            }
+        }
+    }
+
     // MARK: - Credentials Loading (static, no actor isolation needed)
-
-    private struct FullCredentials {
-        let accessToken: String
-        let expiresAt: Double
-    }
-
-    /// Credentials plus the raw Keychain lookup status, so callers can
-    /// distinguish "no credentials stored" from "user denied the prompt".
-    private struct LoadResult {
-        let credentials: FullCredentials?
-        let keychainStatus: OSStatus
-    }
 
     /// Performs the potentially interactive / blocking Keychain lookup off the Swift
     /// concurrency thread pool (and off the main thread) by dispatching to GCD.
@@ -375,27 +564,50 @@ actor TokenResolver {
     private static func loadCredentialsAsync() async -> LoadResult {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                // === Original blocking Keychain + file fallback logic ===
-                let query: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: "Claude Code-credentials",
-                    kSecReturnData as String: true,
-                    kSecMatchLimit as String: kSecMatchLimitOne
-                ]
+                let (candidates, listStatus) = listKeychainCandidates()
+                var lastStatus = listStatus
 
-                var result: AnyObject?
-                let status = SecItemCopyMatching(query as CFDictionary, &result)
+                for candidate in candidates {
+                    var query: [String: Any] = [
+                        kSecClass as String: kSecClassGenericPassword,
+                        kSecAttrService as String: keychainService,
+                        kSecReturnData as String: true,
+                        kSecMatchLimit as String: kSecMatchLimitOne
+                    ]
+                    if let account = candidate.account {
+                        query[kSecAttrAccount as String] = account
+                    }
 
-                if status == errSecSuccess, let data = result as? Data,
-                   let jsonStr = String(data: data, encoding: .utf8),
-                   let creds = parseCredentials(jsonStr) {
-                    debugLog("[TokenResolver] loaded credentials from Keychain")
-                    continuation.resume(returning: LoadResult(credentials: creds, keychainStatus: status))
-                    return
-                }
+                    var result: AnyObject?
+                    let status = SecItemCopyMatching(query as CFDictionary, &result)
+                    lastStatus = status
 
-                if status != errSecSuccess && status != errSecItemNotFound {
-                    debugLog("[TokenResolver] Keychain error: \(status)")
+                    if status == errSecSuccess,
+                       let data = result as? Data,
+                       let jsonStr = String(data: data, encoding: .utf8),
+                       let creds = parseCredentials(jsonStr) {
+                        debugLog("[TokenResolver] loaded credentials from Keychain (acct=\(candidate.account ?? "<nil>"))")
+                        continuation.resume(returning: LoadResult(
+                            credentials: creds,
+                            keychainStatus: status,
+                            keychainAccount: candidate.account,
+                            keychainModDate: candidate.modificationDate
+                        ))
+                        return
+                    }
+
+                    if status == errSecUserCanceled || status == errSecAuthFailed || status == errSecInteractionNotAllowed {
+                        // User denied/cancelled or interaction disallowed — do not
+                        // prompt again for secondary Keychain items.
+                        debugLog("[TokenResolver] Keychain access denied/blocked (status=\(status), acct=\(candidate.account ?? "<nil>"))")
+                        break
+                    }
+
+                    if status == errSecSuccess {
+                        debugLog("[TokenResolver] Keychain item acct=\(candidate.account ?? "<nil>") had no OAuth accessToken, trying next")
+                    } else if status != errSecItemNotFound {
+                        debugLog("[TokenResolver] Keychain error (status=\(status), acct=\(candidate.account ?? "<nil>"))")
+                    }
                 }
 
                 // Try credentials files as fallback
@@ -408,17 +620,17 @@ actor TokenResolver {
                        let jsonStr = String(data: data, encoding: .utf8),
                        let creds = parseCredentials(jsonStr) {
                         debugLog("[TokenResolver] loaded credentials from \(path.lastPathComponent)")
-                        continuation.resume(returning: LoadResult(credentials: creds, keychainStatus: status))
+                        continuation.resume(returning: LoadResult(credentials: creds, keychainStatus: lastStatus))
                         return
                     }
                 }
 
-                continuation.resume(returning: LoadResult(credentials: nil, keychainStatus: status))
+                continuation.resume(returning: LoadResult(credentials: nil, keychainStatus: lastStatus))
             }
         }
     }
 
-    private static func parseCredentials(_ json: String) -> FullCredentials? {
+    static func parseCredentials(_ json: String) -> FullCredentials? {
         guard let data = json.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
@@ -426,7 +638,8 @@ actor TokenResolver {
 
         let source = (obj["claudeAiOauth"] as? [String: Any]) ?? obj
 
-        guard let access = source["accessToken"] as? String ?? source["access_token"] as? String else {
+        guard let access = source["accessToken"] as? String ?? source["access_token"] as? String,
+              !access.isEmpty else {
             return nil
         }
 

@@ -45,18 +45,10 @@ public enum Provider: String, Codable, CaseIterable, Identifiable {
 
     private var cachedIcon: NSImage? {
         if let cached = Self.iconCache[self] { return cached }
-        guard let url = Bundle.module.url(forResource: iconResourceName, withExtension: "svg"),
+        guard let url = Bundle.module.url(forResource: rawValue, withExtension: "svg"),
               let nsImage = NSImage(contentsOf: url) else { return nil }
         Self.iconCache[self] = nsImage
         return nsImage
-    }
-
-    /// Resource name for the SVG icon (decoupled from rawValue for cases like geminiCLI)
-    private var iconResourceName: String {
-        switch self {
-        case .antigravity: return "antigravity"
-        default: return rawValue
-        }
     }
 
     var brandColor: Color {
