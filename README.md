@@ -12,9 +12,8 @@ A lightweight macOS menu bar app that tracks your AI coding tool usage and limit
 |----------|------------|----------------|
 | **Anthropic** (Claude Code) | Auto-discovered from Keychain | Weekly Opus/Sonnet limits, 5h session windows, monthly spend |
 | **OpenAI** (Codex CLI) | Auto-discovered from `~/.codex/auth.json` | 5h session limits, weekly limits, code review, credit balance |
-| **Cursor** | Auto-discovered from local SQLite DB | Premium requests, extra usage |
+| **Grok / Cursor** | Auto-discovered from `~/.grok/auth.json`, then the Cursor app | Included weekly or monthly limit, pay-as-you-go spend, team spend |
 | **Antigravity** | Auto-discovered from running server | Per-model quotas with 5h reset windows |
-| **xAI (Grok Build)** | Auto-discovered from `~/.grok/auth.json` | Shared weekly usage pool (unified billing, June 2026+), extra / on-demand credits |
 | **Kimi Code** | Auto-discovered from `~/.kimi-code/credentials` | Weekly quota, rolling 5-hour rate window |
 
 ## Features
@@ -25,7 +24,7 @@ A lightweight macOS menu bar app that tracks your AI coding tool usage and limit
 - **Auto-refresh** — usage data refreshes every 10 minutes; countdowns tick locally from the last synced reset time
 - **Last-synced cache** — last API snapshot is stored in `~/Library/Application Support/LLMits/usage.sqlite` so the popover opens with the previous numbers immediately
 - **Cached identities** — Claude and Codex percentages are kept per logged-in email, so switching CLI accounts does not lose the previous user's weekly pills. Open the **Cached** tab to compare who to switch to next (5-hour Claude pill only when that window is exhausted)
-- **Token refresh** — self-refreshes expired OAuth tokens (Grok, Antigravity); Claude tokens are refreshed by Claude Code itself and re-read from the Keychain
+- **Token refresh** — self-refreshes expired Antigravity OAuth tokens; Claude, Grok and Cursor renew their own sessions and LLMits re-reads them
 - **Native macOS** — lightweight SwiftUI menu bar app, no Electron
 
 ## Requirements
@@ -64,9 +63,8 @@ LLMits automatically finds your credentials — no manual setup required:
 
 - **Claude Code** — reads OAuth tokens from the macOS Keychain (`Claude Code-credentials` entry)
 - **Codex CLI** — reads from `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`)
-- **Cursor** — reads JWT from `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`
+- **Grok / Cursor** — one shared plan. Reads the `cursor::session` entry in `~/.grok/auth.json`, then falls back to the Cursor app's `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`. Shows the same numbers as `grok usage`. Older xAI-only sign-ins are not supported: run `grok login` again
 - **Antigravity** — discovers running language server processes via `ps`
-- **Grok Build** — reads OAuth session from `~/.grok/auth.json`
 - **Kimi Code** — reads OAuth token from `~/.kimi-code/credentials/kimi-code.json`
 
 ### Local Code Signing
@@ -94,8 +92,9 @@ Sources/LLMits/             # LLMitsCore library
 ├── Views/                  # MenuBarPopover, ProviderSection, Cached roster, live countdown rows
 ├── ViewModels/             # AccountsViewModel, UsageDashboardViewModel
 ├── Services/               # API services per provider + last-synced SQLite cache
-│   ├── GrokBillingParser.swift    # Unified weekly + legacy monthly billing
-│   ├── GrokService.swift          # Grok Build auth.json + billing API
+│   ├── CursorCredentials.swift    # Grok Build / Cursor app session lookup
+│   ├── CursorService.swift        # Shared Grok / Cursor plan API
+│   ├── CursorUsageParser.swift    # Included limit, pay-as-you-go, team spend
 │   ├── KimiUsageParser.swift      # Kimi usages response (resetAt, 5h + weekly)
 │   ├── KimiService.swift          # Kimi Code credentials + usages API
 │   ├── UsageSnapshotStore.swift   # SQLite last-synced usage cache

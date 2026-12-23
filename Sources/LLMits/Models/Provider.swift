@@ -4,19 +4,31 @@ public enum Provider: String, Codable, CaseIterable, Identifiable {
     case anthropic
     case openai
     case antigravity
+    /// The shared Grok / Cursor plan. Keeps the raw value "cursor" so existing
+    /// accounts, Keychain keys and snapshots stay valid.
     case cursor
-    case grok
     case kimi
 
     public var id: String { rawValue }
+
+    /// Grok Build was a separate provider ("grok") until it moved to Cursor
+    /// accounts. Saved data still has that value, and a single value that fails
+    /// to decode would drop the whole saved account list.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let provider = Provider(rawValue: raw == "grok" ? "cursor" : raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown provider \(raw)")
+        }
+        self = provider
+    }
 
     var displayName: String {
         switch self {
         case .anthropic: return "Anthropic (Claude)"
         case .openai: return "OpenAI (Codex / ChatGPT)"
         case .antigravity: return "Antigravity"
-        case .cursor: return "Cursor"
-        case .grok: return "xAI (Grok Build)"
+        case .cursor: return "Grok / Cursor"
         case .kimi: return "Kimi Code"
         }
     }
@@ -57,7 +69,6 @@ public enum Provider: String, Codable, CaseIterable, Identifiable {
         case .openai: return Color(red: 0.34, green: 0.76, blue: 0.67)      // teal
         case .antigravity: return Color(red: 0.26, green: 0.52, blue: 0.96) // blue
         case .cursor: return Color(red: 0.60, green: 0.40, blue: 0.90)      // purple
-        case .grok: return Color(red: 0.0, green: 0.0, blue: 0.0)           // black (xAI)
         case .kimi: return Color(red: 0.35, green: 0.34, blue: 0.84)        // indigo (Moonshot)
         }
     }
@@ -67,8 +78,7 @@ public enum Provider: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return "Session Token (from claude.ai)"
         case .openai: return "Session Token (from chatgpt.com)"
         case .antigravity: return "Auto-discovered from agy CLI / Antigravity (no token needed)"
-        case .cursor: return "Session Token (from cursor.com)"
-        case .grok: return "Auto-discovered from ~/.grok/auth.json (Grok Build)"
+        case .cursor: return "Auto-discovered from Grok Build or the Cursor app"
         case .kimi: return "Auto-discovered from ~/.kimi-code/credentials (Kimi Code CLI)"
         }
     }
@@ -76,7 +86,7 @@ public enum Provider: String, Codable, CaseIterable, Identifiable {
     /// Whether this provider auto-discovers credentials (no manual token paste)
     var isAutoDiscovered: Bool {
         switch self {
-        case .antigravity, .grok, .kimi: return true
+        case .antigravity, .cursor, .kimi: return true
         default: return false
         }
     }

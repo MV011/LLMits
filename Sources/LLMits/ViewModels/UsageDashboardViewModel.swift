@@ -68,7 +68,6 @@ public class UsageDashboardViewModel: ObservableObject {
         case .openai: return OpenAIService()
         case .antigravity: return AntigravityService()
         case .cursor: return CursorService()
-        case .grok: return GrokService()
         case .kimi: return KimiService()
         }
     }

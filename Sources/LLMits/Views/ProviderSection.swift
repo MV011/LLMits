@@ -185,17 +185,22 @@ struct ProviderSection: View {
                 }
             }
         } else if provider == .cursor {
-            let auto = allLimits.first { $0.name == "Auto + Composer" }
-            let api = allLimits.first { $0.name == "API" }
+            // Once the included usage is gone, pay-as-you-go is the live number.
+            let now = Date()
+            let included = usages.first?.groups.first?.limits.first
+            let payAsYouGo = usages.first?.groups.first?.limits.first { $0.name == CursorUsageParser.payAsYouGoName }
             HStack(spacing: 4) {
-                if let auto {
-                    cursorUsedBadge(label: "Auto", limit: auto)
+                if let included, included.percentDisplay != .none {
+                    usedBadge(label: included.windowType == .weekly ? "Wk" : "Mo", limit: included)
                 }
-                if let api {
-                    cursorUsedBadge(label: "API", limit: api)
-                }
-                if auto == nil && api == nil, let first = allLimits.first {
-                    percentBadge(remaining: first.remainingPercentage(at: Date()), color: first.limitColor)
+                if let spend = payAsYouGo?.detail?.split(separator: " ").first,
+                   included.map({ $0.percentDisplay == .none || $0.percentUsed(at: now) >= 1 }) ?? true {
+                    Text(spend)
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
                 }
             }
         } else if let fiveH = fiveHourLimit {
@@ -305,8 +310,8 @@ struct ProviderSection: View {
             .background(Capsule().fill(color.opacity(0.12)))
     }
 
-    private func cursorUsedBadge(label: String, limit: UsageLimit) -> some View {
-        let used = Int(limit.percentUsed * 100)
+    private func usedBadge(label: String, limit: UsageLimit) -> some View {
+        let used = Int((limit.percentUsed(at: Date()) * 100).rounded())
         return HStack(spacing: 2) {
             Text(label)
                 .font(.system(size: 8, weight: .medium, design: .rounded))

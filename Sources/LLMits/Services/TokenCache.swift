@@ -38,7 +38,7 @@ final class TokenCache {
 
     /// File-backed provider credential keys cached here (token + `.expiresAt`
     /// object). Anthropic is intentionally absent — it lives in TokenResolver.
-    private static let providerKeys = ["openai", "grok", "kimi"]
+    private static let providerKeys = ["openai", "kimi"]
 
     /// Drop every cached provider credential. Called when the CredentialWatcher
     /// detects a login/account switch/token rotation so the next fetch re-reads
