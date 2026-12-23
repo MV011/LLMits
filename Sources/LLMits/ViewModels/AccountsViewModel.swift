@@ -31,8 +31,7 @@ public class AccountsViewModel: ObservableObject {
             let hasClaude = Self.hasClaudeCodeCredentials()
             let hasCodex = Self.hasCodexCredentials()
             let hasAntigravity = Self.isAntigravityAvailable()
-            let hasCursor = CursorService.readAuthTokensSync() != nil
-            let hasGrok = Self.hasGrokCredentials()
+            let hasCursor = await !CursorCredentials.sessions().isEmpty
             let hasKimi = Self.hasKimiCredentials()
 
             // Capture weak self before entering MainActor context
@@ -52,10 +51,7 @@ public class AccountsViewModel: ObservableObject {
                     vm.addAccount(provider: .antigravity, displayName: "Antigravity", token: "mock-token")
                 }
                 if hasCursor && !tombstoned.contains(Provider.cursor.rawValue) && vm.accountsFor(provider: .cursor).isEmpty {
-                    vm.addAccount(provider: .cursor, displayName: "Cursor", token: "mock-token")
-                }
-                if hasGrok && !tombstoned.contains(Provider.grok.rawValue) && vm.accountsFor(provider: .grok).isEmpty {
-                    vm.addAccount(provider: .grok, displayName: "Grok Build", token: "mock-token")
+                    vm.addAccount(provider: .cursor, displayName: "Grok / Cursor", token: "mock-token")
                 }
                 if hasKimi && !tombstoned.contains(Provider.kimi.rawValue) && vm.accountsFor(provider: .kimi).isEmpty {
                     vm.addAccount(provider: .kimi, displayName: "Kimi Code", token: "mock-token")
@@ -113,13 +109,6 @@ public class AccountsViewModel: ObservableObject {
         }
         return FileManager.default.fileExists(
             atPath: home.appendingPathComponent(".codex/auth.json").path
-        )
-    }
-
-    nonisolated private static func hasGrokCredentials() -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return FileManager.default.fileExists(
-            atPath: home.appendingPathComponent(".grok/auth.json").path
         )
     }
 
@@ -182,6 +171,25 @@ public class AccountsViewModel: ObservableObject {
             return
         }
         debugLog("[Accounts] loaded \(saved.count) accounts")
-        accounts = saved
+        accounts = Self.mergingSharedPlan(saved)
+        for dropped in saved where !accounts.contains(where: { $0.id == dropped.id }) {
+            KeychainManager.delete(key: dropped.tokenKeychainKey)
+        }
+    }
+
+    /// Separate Grok and Cursor accounts both decode as `.cursor` and would show
+    /// the same plan twice, so keep the first and give it the shared name.
+    nonisolated static func mergingSharedPlan(_ saved: [Account]) -> [Account] {
+        var hasSharedPlan = false
+        return saved.compactMap { account in
+            guard account.provider == .cursor else { return account }
+            guard !hasSharedPlan else { return nil }
+            hasSharedPlan = true
+            var merged = account
+            if ["Cursor", "Cursor Account", "Grok Build", "xAI (Grok Build) Account"].contains(account.displayName) {
+                merged.displayName = Provider.cursor.displayName
+            }
+            return merged
+        }
     }
 }

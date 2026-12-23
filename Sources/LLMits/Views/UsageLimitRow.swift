@@ -18,7 +18,7 @@ struct UsageLimitRow: View {
             case .remaining:
                 return "\(limit.remainingPercentage(at: date))% left"
             case .used:
-                return "\(Int(used * 100))%"
+                return "\(Int((used * 100).rounded()))%"
             case .none:
                 return ""
             }

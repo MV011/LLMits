@@ -255,8 +255,8 @@ final class CredentialWatcher {
             } else {
                 lastCursorDBStamp = stamp
                 lastCursorIdentity = nil
-                if let (userId, jwt) = CursorService.readAuthTokensSync() {
-                    let identity = "cursor:\(userId):\(jwt.hashValue)"
+                if let session = CursorCredentials.readIDESession() {
+                    let identity = "cursor:\(session.userId):\(session.jwt.hashValue)"
                     parts.append(identity)
                     lastCursorIdentity = identity
                 }
