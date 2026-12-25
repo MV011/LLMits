@@ -6,7 +6,13 @@ struct RosterUrgencyTests {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)
 
     private func snapshot(provider: Provider = .anthropic, reset: Date?, used: Double = 1) -> UsageSnapshot {
-        let name = provider == .anthropic ? "Weekly Overall" : "Codex — Weekly"
+        let name: String
+        switch provider {
+        case .anthropic: name = "Weekly Overall"
+        case .openai: name = "Codex — Weekly"
+        case .antigravity: name = "Gemini Models"
+        default: name = "Weekly"
+        }
         return UsageSnapshot(accountID: UUID(), provider: provider, fetchedAt: now.addingTimeInterval(-8 * 86400),
                              identity: "cached-account", groups: [UsageGroup(name: name, limits: [
                                 UsageLimit(name: name, percentUsed: used, resetAt: reset, windowType: .weekly)
@@ -36,6 +42,12 @@ struct RosterUrgencyTests {
         let account = snapshot(provider: .openai, reset: now.addingTimeInterval(-27 * 86400))
         #expect(RosterUrgency.level(for: account, at: now, isCurrent: false) == .ready)
         #expect(RosterUrgency.level(for: account, at: now.addingTimeInterval(30 * 86400), isCurrent: false) == .ready)
+    }
+
+    @Test func antigravityMarksPassedResetAsReadyWithoutInventingNextCycle() {
+        let account = snapshot(provider: .antigravity, reset: now.addingTimeInterval(-14 * 86400))
+        #expect(RosterUrgency.level(for: account, at: now, isCurrent: false) == .ready)
+        #expect(RosterUrgency.level(for: account, at: now, isCurrent: true) == .none)
     }
 
     @Test func sessionResetDoesNotMakeTheWholeWeeklyAccountUnused() {

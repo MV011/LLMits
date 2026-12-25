@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 /// Pre-resolved Antigravity server info (discovered BEFORE entering async task groups).
 struct AntigravityServerInfo: Sendable {
@@ -137,14 +138,119 @@ struct AntigravityService: UsageService {
         return nil
     }
 
-    /// The active Google account email from ~/.gemini/google_accounts.json.
+    /// The active Google account email for Antigravity.
+    ///
+    /// Precedence matches `fetchUsage`:
+    /// 1. `agy` CLI OAuth token files in `~/.gemini/antigravity-cli/`
+    ///    (`antigravity-oauth-token-unified` / `antigravity-oauth-token`)
+    /// 2. Legacy `~/.gemini/google_accounts.json`
+    /// 3. Antigravity desktop app `state.vscdb` (`antigravityAuthStatus`) when
+    ///    the `agy` CLI is not installed (avoiding a stale IDE email after `agy logout`).
     func currentIdentity() async -> String? {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .utility).async {
-                let email = GoogleOAuthHelper.readAccountEmail()
-                cont.resume(returning: email == "Antigravity" ? nil : email)
+                cont.resume(returning: Self.readCurrentIdentitySync())
             }
         }
+    }
+
+    static func readCurrentIdentitySync(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        hasAgyCLI: Bool? = nil
+    ) -> String? {
+        let fm = FileManager.default
+        let cliDir = homeDirectory.appendingPathComponent(".gemini/antigravity-cli")
+        let unifiedFile = cliDir.appendingPathComponent("antigravity-oauth-token-unified")
+        let legacyFile = cliDir.appendingPathComponent("antigravity-oauth-token")
+        let unifiedMarker = homeDirectory.appendingPathComponent(".gemini/antigravity-unified-session")
+
+        let tokenFiles: [URL]
+        if fm.fileExists(atPath: unifiedMarker.path) {
+            tokenFiles = [unifiedFile, legacyFile]
+        } else {
+            let unifiedDate = (try? fm.attributesOfItem(atPath: unifiedFile.path)[.modificationDate] as? Date) ?? .distantPast
+            let legacyDate = (try? fm.attributesOfItem(atPath: legacyFile.path)[.modificationDate] as? Date) ?? .distantPast
+            tokenFiles = legacyDate > unifiedDate ? [legacyFile, unifiedFile] : [unifiedFile, legacyFile]
+        }
+
+        for file in tokenFiles {
+            if let email = readEmailFromOAuthTokenFile(file) {
+                return email
+            }
+        }
+
+        let legacyGoogleAccounts = homeDirectory.appendingPathComponent(".gemini/google_accounts.json")
+        if let data = try? Data(contentsOf: legacyGoogleAccounts),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let active = normalizedEmail(json["active"] as? String) {
+            return active
+        }
+
+        let agyInstalled = hasAgyCLI ?? (findAgyExecutable(homeDirectory: homeDirectory) != nil)
+        if !agyInstalled {
+            let stateDB = homeDirectory.appendingPathComponent(
+                "Library/Application Support/Antigravity/User/globalStorage/state.vscdb"
+            )
+            if let email = readEmailFromDesktopStateDB(stateDB) {
+                return email
+            }
+        }
+
+        return nil
+    }
+
+    private static func readEmailFromOAuthTokenFile(_ url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let email = normalizedEmail(json["id_token_email"] as? String) {
+            return email
+        }
+        if let email = normalizedEmail(json["email"] as? String) {
+            return email
+        }
+        if let idToken = json["id_token"] as? String,
+           let payload = JWT.payload(idToken),
+           let email = normalizedEmail(payload["email"] as? String) {
+            return email
+        }
+        return nil
+    }
+
+    private static func readEmailFromDesktopStateDB(_ dbURL: URL) -> String? {
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 1000)
+
+        let sql = "SELECT value FROM ItemTable WHERE key = 'antigravityAuthStatus' LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+
+        guard sqlite3_step(stmt) == SQLITE_ROW,
+              let cString = sqlite3_column_text(stmt, 0) else {
+            return nil
+        }
+        let data = Data(bytes: cString, count: Int(sqlite3_column_bytes(stmt, 0)))
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return normalizedEmail(json["email"] as? String)
+    }
+
+    private static func normalizedEmail(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.caseInsensitiveCompare("Antigravity") != .orderedSame else {
+            return nil
+        }
+        return trimmed
     }
 
     func fetchUsage(token: String) async throws -> [UsageGroup] {

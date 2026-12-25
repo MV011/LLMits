@@ -2,7 +2,7 @@ import SwiftUI
 
 struct RosterView: View {
     @EnvironmentObject var dashboardVM: UsageDashboardViewModel
-    private let providers: [Provider] = [.anthropic, .openai]
+    private let providers: [Provider] = [.anthropic, .openai, .antigravity]
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -37,7 +37,7 @@ struct RosterView: View {
                 .foregroundStyle(.secondary)
             Text("No saved accounts")
                 .font(.system(size: 15, weight: .semibold))
-            Text("Use Claude or Codex to save usage here.")
+            Text("Use Claude, Codex, or Antigravity to save usage here.")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
         }
@@ -50,7 +50,7 @@ struct RosterView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
                 provider.icon.frame(width: 14, height: 14)
-                Text(provider == .anthropic ? "Claude" : "Codex")
+                Text(sectionTitle(for: provider))
                     .font(.system(size: 13, weight: .semibold))
                 Text("\(snapshots.count)")
                     .font(.system(size: 11))
@@ -85,6 +85,15 @@ struct RosterView: View {
             }
             .background(Color(nsColor: .controlBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func sectionTitle(for provider: Provider) -> String {
+        switch provider {
+        case .anthropic: return "Claude"
+        case .openai: return "Codex"
+        case .antigravity: return "Antigravity"
+        default: return provider.displayName
         }
     }
 

@@ -52,6 +52,15 @@ struct ProviderSection: View {
         allLimits.first { $0.windowType == .fiveHour }
     }
 
+    /// Single-account identity shown directly on the Antigravity summary card so
+    /// the signed-in Google account is visible without expanding.
+    private var headerIdentity: String? {
+        guard provider == .antigravity, usages.count == 1 else { return nil }
+        guard let identity = usages.first?.identity?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !identity.isEmpty else { return nil }
+        return identity
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Provider header
@@ -70,15 +79,27 @@ struct ProviderSection: View {
                             .frame(width: 14, height: 14)
                     }
 
-                    Text(provider.displayName)
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.primary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(provider.displayName)
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if let headerIdentity {
+                            Text(headerIdentity)
+                                .font(.system(size: 10, design: .rounded))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(headerIdentity)
+                        }
+                    }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     // Summary badge when collapsed
                     if !isExpanded {
                         collapsedBadge
+                            .layoutPriority(1)
                     }
 
                     Image(systemName: "chevron.right")
@@ -220,6 +241,9 @@ struct ProviderSection: View {
                 return "\(usage.account.displayName) · \(identity)"
             }
             return usage.account.displayName
+        }
+        if headerIdentity != nil {
+            return nil
         }
         return usage.identity
     }

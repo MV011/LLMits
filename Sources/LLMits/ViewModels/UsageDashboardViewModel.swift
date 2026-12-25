@@ -45,8 +45,8 @@ public class UsageDashboardViewModel: ObservableObject {
     @Published var accountUsages: [AccountUsageData] = []
     @Published var isRefreshing = false
     @Published var lastRefreshed: Date?
-    /// Last-known usage per Claude / Codex identity, including accounts that
-    /// are not currently logged in.
+    /// Last-known usage per Claude, Codex, and Antigravity identity, including
+    /// accounts that are not currently logged in.
     @Published var rosterSnapshots: [UsageSnapshot] = []
 
     public init() {}
@@ -282,7 +282,7 @@ public class UsageDashboardViewModel: ObservableObject {
     }
 
     func reloadRoster() {
-        rosterSnapshots = snapshotStore.loadIdentities(providers: [.anthropic, .openai])
+        rosterSnapshots = snapshotStore.loadIdentities(providers: [.anthropic, .openai, .antigravity])
     }
 
     func deleteRosterIdentity(_ snapshot: UsageSnapshot) {

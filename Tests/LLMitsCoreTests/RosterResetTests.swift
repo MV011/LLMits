@@ -6,15 +6,26 @@ struct RosterResetTests {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)
 
     private func group(_ provider: Provider, type: UsageLimit.WindowType, resetAt: Date?) -> UsageGroup {
-        let name = type == .weekly
-            ? (provider == .anthropic ? "Weekly Overall" : "Codex — Weekly")
-            : (provider == .anthropic ? "5-Hour Session" : "Codex — 5h")
+        let name: String
+        switch provider {
+        case .anthropic:
+            name = type == .weekly ? "Weekly Overall" : "5-Hour Session"
+        case .openai:
+            name = type == .weekly ? "Codex — Weekly" : "Codex — 5h"
+        case .antigravity:
+            name = "Gemini Models"
+        default:
+            name = type == .weekly ? "Weekly" : "5-Hour"
+        }
+        let limitName = provider == .antigravity
+            ? (type == .weekly ? "Weekly Limit Remaining" : "Five Hour Limit Remaining")
+            : name
         return UsageGroup(name: name, limits: [
-            UsageLimit(name: name, percentUsed: 0.25, resetAt: resetAt, windowType: type)
+            UsageLimit(name: limitName, percentUsed: 0.25, resetAt: resetAt, windowType: type)
         ])
     }
 
-    @Test(arguments: ["anthropic", "openai"])
+    @Test(arguments: ["anthropic", "openai", "antigravity"])
     func bothWindowsShowResetCountdowns(providerName: String) throws {
         let provider = try #require(Provider(rawValue: providerName))
         let groups = [
@@ -35,7 +46,7 @@ struct RosterResetTests {
         #expect(session.limit?.remainingPercentage(at: later) == 75)
     }
 
-    @Test(arguments: ["anthropic", "openai"], ["5-hour", "Weekly"])
+    @Test(arguments: ["anthropic", "openai", "antigravity"], ["5-hour", "Weekly"])
     func expiredSnapshotShowsReadinessWithoutChangingStoredUsage(providerName: String, windowName: String) throws {
         let provider = try #require(Provider(rawValue: providerName))
         let type = try #require(UsageLimit.WindowType(rawValue: windowName))
@@ -58,7 +69,7 @@ struct RosterResetTests {
         #expect(expired.resetHelp(at: resetAt).contains("estimated"))
     }
 
-    @Test(arguments: ["anthropic", "openai"], ["5-hour", "Weekly"])
+    @Test(arguments: ["anthropic", "openai", "antigravity"], ["5-hour", "Weekly"])
     func missingResetIsExplicit(providerName: String, windowName: String) throws {
         let provider = try #require(Provider(rawValue: providerName))
         let type = try #require(UsageLimit.WindowType(rawValue: windowName))
@@ -128,5 +139,50 @@ struct RosterResetTests {
         #expect(pill.nextReset(at: now) == nil)
         #expect(pill.resetDateDescription(at: now)?.hasPrefix("Ready since:") == true)
         #expect(pill.limit?.resetAt == recorded)
+    }
+
+    @Test func antigravitySelectsMostConstrainedPrimaryPoolAndIgnoresScopedModelPools() throws {
+        let geminiWeeklyReset = now.addingTimeInterval(5 * 86400)
+        let gemini5hReset = now.addingTimeInterval(4 * 3600)
+        let claudeWeeklyReset = now.addingTimeInterval(2 * 86400)
+        let groups = [
+            UsageGroup(name: "Gemini Models", limits: [
+                UsageLimit(name: "Weekly Limit Remaining", percentUsed: 0.06, resetAt: geminiWeeklyReset, windowType: .weekly),
+                UsageLimit(name: "Five Hour Limit Remaining", percentUsed: 0.03, resetAt: gemini5hReset, windowType: .fiveHour),
+            ]),
+            UsageGroup(name: "Claude and GPT models", limits: [
+                UsageLimit(name: "Weekly Limit Remaining", percentUsed: 0.40, resetAt: claudeWeeklyReset, windowType: .weekly),
+                UsageLimit(name: "Five Hour Limit Remaining", percentUsed: 0, resetAt: nil, windowType: .fiveHour),
+            ]),
+            UsageGroup(name: "Gemini 4 Argon", limits: [
+                UsageLimit(name: "Gemini 4 Argon Weekly Limit", percentUsed: 1.0, resetAt: now.addingTimeInterval(6 * 86400), windowType: .weekly),
+            ]),
+        ]
+
+        let pills = RosterPills.pills(for: .antigravity, groups: groups, at: now)
+        let weekly = try #require(pills.first { $0.label == "Wk" })
+        let session = try #require(pills.first { $0.label == "5h" })
+        #expect(pills.map(\.label) == ["Wk", "5h"])
+        #expect(weekly.limit?.remainingPercentage(at: now) == 60)
+        #expect(weekly.limit?.resetAt == claudeWeeklyReset)
+        #expect(session.limit?.remainingPercentage(at: now) == 97)
+        #expect(session.limit?.resetAt == gemini5hReset)
+    }
+
+    @Test func antigravityPrefersExpiredResetOverUntouchedPoolWithNilReset() throws {
+        let expiredReset = now.addingTimeInterval(-3 * 86400)
+        let groups = [
+            UsageGroup(name: "Gemini Models", limits: [
+                UsageLimit(name: "Weekly Limit Remaining", percentUsed: 0.2, resetAt: expiredReset, windowType: .weekly),
+            ]),
+            UsageGroup(name: "Claude and GPT models", limits: [
+                UsageLimit(name: "Weekly Limit Remaining", percentUsed: 0, resetAt: nil, windowType: .weekly),
+            ]),
+        ]
+
+        let weekly = try #require(RosterPills.pills(for: .antigravity, groups: groups, at: now).first)
+        #expect(weekly.label == "Wk")
+        #expect(weekly.kind == .resetPassed)
+        #expect(weekly.limit?.resetAt == expiredReset)
     }
 }

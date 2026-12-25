@@ -242,4 +242,47 @@ struct TokenResolverAndSnapshotTests {
         #expect(usage.groups.first?.limits.first?.percentUsed == 0.12)
         #expect(usage.identity == "cached@example.com")
     }
+
+    @Test func antigravityIdentitySnapshotsPersistAcrossAccountSwitches() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("llmits-agy-roster-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let store = UsageSnapshotStore(dbURL: url)
+        let accountID = UUID()
+        let reset = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let groupsA = [UsageGroup(name: "Gemini Models", limits: [
+            UsageLimit(name: "Weekly Limit Remaining", percentUsed: 0.06, resetAt: reset, windowType: .weekly),
+            UsageLimit(name: "Five Hour Limit Remaining", percentUsed: 0.03, resetAt: reset, windowType: .fiveHour),
+        ])]
+        let groupsB = [UsageGroup(name: "Gemini Models", limits: [
+            UsageLimit(name: "Weekly Limit Remaining", percentUsed: 0.72, resetAt: reset, windowType: .weekly),
+            UsageLimit(name: "Five Hour Limit Remaining", percentUsed: 0.45, resetAt: reset, windowType: .fiveHour),
+        ])]
+
+        store.save(UsageSnapshot(
+            accountID: accountID,
+            provider: .antigravity,
+            fetchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            identity: "first@gmail.com",
+            groups: groupsA,
+            error: nil
+        ))
+        store.save(UsageSnapshot(
+            accountID: accountID,
+            provider: .antigravity,
+            fetchedAt: Date(timeIntervalSince1970: 1_700_001_000),
+            identity: "second@gmail.com",
+            groups: groupsB,
+            error: nil
+        ))
+
+        let roster = store.loadIdentities(providers: [.anthropic, .openai, .antigravity])
+        #expect(roster.count == 2)
+        let first = try #require(roster.first { $0.identity == "first@gmail.com" })
+        let second = try #require(roster.first { $0.identity == "second@gmail.com" })
+        #expect(first.groups.first?.limits.first?.percentUsed == 0.06)
+        #expect(second.groups.first?.limits.first?.percentUsed == 0.72)
+    }
 }

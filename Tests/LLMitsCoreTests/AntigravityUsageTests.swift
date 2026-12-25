@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import LLMitsCore
 
@@ -204,14 +205,131 @@ struct AntigravityUsageTests {
         #expect(missing == nil)
     }
 
+    // MARK: - Identity Resolution
+
+    private func makeTempHome() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("llmits-agy-home-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func writeJSON(_ object: [String: Any], to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONSerialization.data(withJSONObject: object)
+        try data.write(to: url)
+    }
+
+    private func makeJWT(payload: [String: Any]) throws -> String {
+        let headerData = try JSONSerialization.data(withJSONObject: ["alg": "none"])
+        let payloadData = try JSONSerialization.data(withJSONObject: payload)
+        func b64url(_ data: Data) -> String {
+            data.base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        return "\(b64url(headerData)).\(b64url(payloadData)).sig"
+    }
+
+    @Test func unifiedSessionMarkerPrefersUnifiedOAuthTokenEmail() throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let cliDir = home.appendingPathComponent(".gemini/antigravity-cli")
+        let unified = cliDir.appendingPathComponent("antigravity-oauth-token-unified")
+        let legacy = cliDir.appendingPathComponent("antigravity-oauth-token")
+        let marker = home.appendingPathComponent(".gemini/antigravity-unified-session")
+
+        try writeJSON(["id_token_email": "unified@example.com", "unified": true], to: unified)
+        try writeJSON(["id_token_email": "legacy@example.com"], to: legacy)
+        FileManager.default.createFile(atPath: marker.path, contents: Data())
+
+        // Even if legacy has a newer mtime, the unified marker keeps unified primary.
+        let newer = Date().addingTimeInterval(3600)
+        try FileManager.default.setAttributes([.modificationDate: newer], ofItemAtPath: legacy.path)
+
+        #expect(AntigravityService.readCurrentIdentitySync(homeDirectory: home, hasAgyCLI: true) == "unified@example.com")
+    }
+
+    @Test func withoutUnifiedMarkerPicksMoreRecentlyModifiedTokenFile() throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let cliDir = home.appendingPathComponent(".gemini/antigravity-cli")
+        let unified = cliDir.appendingPathComponent("antigravity-oauth-token-unified")
+        let legacy = cliDir.appendingPathComponent("antigravity-oauth-token")
+
+        try writeJSON(["id_token_email": "unified@example.com"], to: unified)
+        try writeJSON(["id_token_email": "legacy@example.com"], to: legacy)
+
+        let older = Date(timeIntervalSince1970: 1_700_000_000)
+        let newer = Date(timeIntervalSince1970: 1_700_050_000)
+        try FileManager.default.setAttributes([.modificationDate: older], ofItemAtPath: unified.path)
+        try FileManager.default.setAttributes([.modificationDate: newer], ofItemAtPath: legacy.path)
+
+        #expect(AntigravityService.readCurrentIdentitySync(homeDirectory: home, hasAgyCLI: true) == "legacy@example.com")
+    }
+
+    @Test func fallsBackToJWTIdTokenAndGoogleAccountsJSON() throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let cliDir = home.appendingPathComponent(".gemini/antigravity-cli")
+        let tokenFile = cliDir.appendingPathComponent("antigravity-oauth-token-unified")
+        let jwt = try makeJWT(payload: ["email": "jwt-user@example.com"])
+        try writeJSON(["id_token": jwt], to: tokenFile)
+
+        #expect(AntigravityService.readCurrentIdentitySync(homeDirectory: home, hasAgyCLI: true) == "jwt-user@example.com")
+
+        try FileManager.default.removeItem(at: tokenFile)
+        let googleAccounts = home.appendingPathComponent(".gemini/google_accounts.json")
+        try writeJSON(["active": "legacy-google@example.com"], to: googleAccounts)
+
+        #expect(AntigravityService.readCurrentIdentitySync(homeDirectory: home, hasAgyCLI: true) == "legacy-google@example.com")
+    }
+
+    @Test func desktopStateDBFallbackOnlyAppliesWhenAgyCLIIsAbsent() throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let stateDB = home.appendingPathComponent(
+            "Library/Application Support/Antigravity/User/globalStorage/state.vscdb"
+        )
+        try FileManager.default.createDirectory(at: stateDB.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var db: OpaquePointer?
+        try #require(sqlite3_open(stateDB.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_exec(db, "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);", nil, nil, nil) == SQLITE_OK)
+        let insertSQL = """
+        INSERT INTO ItemTable (key, value)
+        VALUES ('antigravityAuthStatus', '{"email":"desktop@example.com","name":"Desktop"}');
+        """
+        try #require(sqlite3_exec(db, insertSQL, nil, nil, nil) == SQLITE_OK)
+
+        // When agy CLI is installed and logged out, do not report a stale desktop IDE email.
+        #expect(AntigravityService.readCurrentIdentitySync(homeDirectory: home, hasAgyCLI: true) == nil)
+        // When agy CLI is not installed, fall back to the Antigravity desktop app account.
+        #expect(AntigravityService.readCurrentIdentitySync(homeDirectory: home, hasAgyCLI: false) == "desktop@example.com")
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["LLMITS_ANTIGRAVITY_LIVE_CHECK"] == "1"))
     func liveUsageFromInstalledAgyCLI() async throws {
+        let identity = await service.currentIdentity()
+        #expect(identity != nil)
+        print("Live Antigravity identity: \(identity ?? "nil")")
         let groups = try await service.fetchUsage(token: "mock")
         #expect(!groups.isEmpty)
+        let pills = RosterPills.pills(for: .antigravity, groups: groups)
+        #expect(!pills.isEmpty)
         for group in groups {
             for limit in group.limits {
                 print("Live Antigravity: \(group.name) / \(limit.name) -> \(limit.remainingPercentage(at: Date()))% left")
             }
+        }
+        for pill in pills {
+            print("Live Antigravity roster pill: \(pill.label) -> \(pill.limit?.remainingPercentage(at: Date()) ?? -1)% (\(pill.resetDescription(at: Date())))")
         }
     }
 }

@@ -71,6 +71,7 @@ public enum RosterPills {
         switch provider {
         case .anthropic: return claude(groups: groups, at: date)
         case .openai: return codex(groups: groups, at: date, fetchedAt: fetchedAt ?? date)
+        case .antigravity: return antigravity(groups: groups, at: date)
         default: return []
         }
     }
@@ -112,6 +113,54 @@ public enum RosterPills {
             pills.append(pill(label: "5h", limit: fiveHour, at: date))
         }
         return pills
+    }
+
+    private static func antigravity(groups: [UsageGroup], at date: Date) -> [RosterPill] {
+        let primaryGroups = groups.filter { group in
+            let lower = group.name.lowercased()
+            return lower == "gemini models"
+                || lower == "claude and gpt models"
+                || lower == "antigravity"
+        }
+        let sourceGroups = primaryGroups.isEmpty ? groups : primaryGroups
+        let limits = sourceGroups
+            .flatMap(\.limits)
+            .filter { $0.percentDisplay != .none }
+
+        var pills: [RosterPill] = []
+        if let weekly = selectAntigravityLimit(from: limits, windowType: .weekly, at: date) {
+            pills.append(pill(label: "Wk", limit: weekly, at: date))
+        }
+        if let fiveHour = selectAntigravityLimit(from: limits, windowType: .fiveHour, at: date) {
+            pills.append(pill(label: "5h", limit: fiveHour, at: date))
+        }
+        return pills
+    }
+
+    private static func selectAntigravityLimit(
+        from limits: [UsageLimit],
+        windowType: UsageLimit.WindowType,
+        at date: Date
+    ) -> UsageLimit? {
+        let matching = limits.filter { $0.windowType == windowType }
+        return matching.max { lhs, rhs in
+            let lhsUsed = lhs.percentUsed(at: date)
+            let rhsUsed = rhs.percentUsed(at: date)
+            if lhsUsed != rhsUsed { return lhsUsed < rhsUsed }
+
+            let lhsHasReset = lhs.resetAt != nil
+            let rhsHasReset = rhs.resetAt != nil
+            if lhsHasReset != rhsHasReset { return !lhsHasReset }
+
+            if lhs.percentUsed != rhs.percentUsed { return lhs.percentUsed < rhs.percentUsed }
+
+            if let lhsReset = lhs.resetAt, let rhsReset = rhs.resetAt, lhsReset != rhsReset {
+                return lhsReset > rhsReset
+            }
+
+            // Preserve original group ordering (e.g. Gemini Models before Claude and GPT models).
+            return false
+        }
     }
 
     private static func pill(label: String, limit: UsageLimit, at date: Date, repeatsWeekly: Bool = false) -> RosterPill {

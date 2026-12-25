@@ -9,12 +9,24 @@ struct RosterOrderingTests {
                           weeklyReset: Date?, used: Double = 0.5,
                           sessionReset: Date? = nil, sessionUsed: Double = 0,
                           fetchedAt: Date? = nil) -> UsageSnapshot {
-        let weeklyName = provider == .anthropic ? "Weekly Overall" : "Codex — Weekly"
+        let weeklyName: String
+        switch provider {
+        case .anthropic: weeklyName = "Weekly Overall"
+        case .openai: weeklyName = "Codex — Weekly"
+        case .antigravity: weeklyName = "Gemini Models"
+        default: weeklyName = "Weekly"
+        }
         var groups = [UsageGroup(name: weeklyName, limits: [
             UsageLimit(name: weeklyName, percentUsed: used, resetAt: weeklyReset, windowType: .weekly)
         ])]
         if let sessionReset {
-            let sessionName = provider == .anthropic ? "5-Hour Session" : "Codex — 5h"
+            let sessionName: String
+            switch provider {
+            case .anthropic: sessionName = "5-Hour Session"
+            case .openai: sessionName = "Codex — 5h"
+            case .antigravity: sessionName = "Gemini Models"
+            default: sessionName = "5-Hour"
+            }
             groups.append(UsageGroup(name: sessionName, limits: [
                 UsageLimit(name: sessionName, percentUsed: sessionUsed, resetAt: sessionReset, windowType: .fiveHour)
             ]))
@@ -66,6 +78,13 @@ struct RosterOrderingTests {
         let newer = snapshot("newer", provider: .openai, weeklyReset: now.addingTimeInterval(-86400), used: 1)
         let future = snapshot("future", provider: .openai, weeklyReset: now.addingTimeInterval(86400))
         #expect(order([future, newer, older]) == ["older", "newer", "future"])
+    }
+
+    @Test func antigravityOrdersAvailableBeforeBlockedAndOldestReadyFirst() {
+        let readyOld = snapshot("ready-old", provider: .antigravity, weeklyReset: now.addingTimeInterval(-10 * 86400), used: 1)
+        let active = snapshot("active", provider: .antigravity, weeklyReset: now.addingTimeInterval(5 * 86400), used: 0.06)
+        let blocked = snapshot("blocked", provider: .antigravity, weeklyReset: now.addingTimeInterval(3600), used: 1)
+        #expect(order([blocked, active, readyOld]) == ["ready-old", "active", "blocked"])
     }
 
     @Test func scopedModelExhaustionDoesNotBlockOtherModels() {

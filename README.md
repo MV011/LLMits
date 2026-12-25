@@ -23,7 +23,7 @@ A lightweight macOS menu bar app that tracks your AI coding tool usage and limit
 - **Red alerts** — cards turn red when limits are exhausted, with countdown timers
 - **Auto-refresh** — usage data refreshes every 10 minutes; countdowns tick locally from the last synced reset time
 - **Last-synced cache** — last API snapshot is stored in `~/Library/Application Support/LLMits/usage.sqlite` so the popover opens with the previous numbers immediately
-- **Cached identities** — Claude and Codex percentages are kept per logged-in email, so switching CLI accounts does not lose the previous user's weekly pills. Open the **Cached** tab to compare who to switch to next (5-hour Claude pill only when that window is exhausted)
+- **Cached identities** — Claude, Codex, and Antigravity usage stats are kept per logged-in email, so switching CLI accounts does not lose the previous user's weekly pills. Open the **Accounts** tab to compare who to switch to next
 - **Token refresh** — self-refreshes expired Antigravity OAuth tokens; Claude, Grok and Cursor renew their own sessions and LLMits re-reads them
 - **Native macOS** — lightweight SwiftUI menu bar app, no Electron
 

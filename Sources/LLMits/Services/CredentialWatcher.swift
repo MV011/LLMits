@@ -54,7 +54,8 @@ final class CredentialWatcher {
             home.appendingPathComponent(".claude"),                // Claude Code credentials fallback
             home.appendingPathComponent(".grok"),                  // Grok CLI auth.json
             home.appendingPathComponent(".codex"),                 // Codex CLI auth.json
-            home.appendingPathComponent(".gemini"),                // Gemini/Antigravity oauth_creds.json
+            home.appendingPathComponent(".gemini"),                // Gemini/Antigravity oauth_creds.json + unified marker
+            home.appendingPathComponent(".gemini/antigravity-cli"), // agy CLI OAuth tokens
             home.appendingPathComponent(
                 "Library/Application Support/Antigravity"          // Antigravity CLI/app credential-user-scope
             ),
@@ -194,6 +195,9 @@ final class CredentialWatcher {
             ".codex/auth.json",
             ".gemini/oauth_creds.json",
             ".gemini/google_accounts.json",
+            ".gemini/antigravity-unified-session",
+            ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+            ".gemini/antigravity-cli/antigravity-oauth-token",
             "Library/Application Support/Antigravity/credential-user-scope",
             ".claude/.credentials.json",
             ".claude/credentials.json",
